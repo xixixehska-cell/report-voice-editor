@@ -252,7 +252,7 @@ folder_btn.configure(state="disabled")
 
 # ================================================================ 진행 단계 그리기
 state = {"step": -1, "done": False, "err": False, "t0": None, "spin": 0, "running": False,
-         "projs": [], "dub": "", "detail": ""}
+         "projs": [], "dub": "", "detail": "", "skip": set()}
 
 
 def draw_steps():
@@ -268,7 +268,11 @@ def draw_steps():
     for i, x in enumerate(xs):
         done = state["done"] or i < cur
         now = (i == cur) and not state["done"]
-        if now and state["err"]:
+        if i in state["skip"] and (done or now):                  # 넣지 않아 건너뛴 단계
+            cv.create_oval(x - r, cy - r, x + r, cy + r, fill=NEUTRAL_BG, outline="")
+            cv.create_text(x, cy, text="–", fill=MUTED, font=FB)
+            col = MUTED
+        elif now and state["err"]:
             cv.create_oval(x - r, cy - r, x + r, cy + r, fill=ERR_BG, outline="")
             cv.create_text(x, cy, text="!", fill=ERR, font=FB)
             col = ERR
@@ -423,11 +427,14 @@ def start():
     if not script:
         messagebox.showinfo("알림", "원고를 붙여넣어 주세요.")
         return
-    if not dub_field.files:
-        messagebox.showinfo("알림", "더빙 원본 파일을 골라주세요.")
+    ivs = list(iv_field.files)
+    if not dub_field.files and not ivs:
+        messagebox.showinfo("알림", "더빙 원본이나 인터뷰 원본 중 하나는 넣어주세요.")
         return
-    dub = dub_field.files[0]
-    state.update(step=0, done=False, err=False, t0=time.time(), running=True, projs=[], dub=dub, detail="")
+    dub = dub_field.files[0] if dub_field.files else None
+    skip = ({1} if not dub else set()) | ({2} if not ivs else set())
+    state.update(step=0, done=False, err=False, t0=time.time(), running=True, projs=[], dub=dub or ivs[0],
+                 detail="", skip=skip)
     run_btn.configure(state="disabled", bg="#9a9a9a", cursor="arrow")
     review_btn.configure(state="disabled")
     folder_btn.configure(state="disabled")
@@ -437,7 +444,7 @@ def start():
     clear_points()
     label(lst, "끝나면 여기에 나와요", font=F, fg=MUTED).pack(anchor="w", pady=4)
     tick()
-    threading.Thread(target=worker, args=(script, dub, list(iv_field.files), denoise_var.get(), clarity_var.get()),
+    threading.Thread(target=worker, args=(script, dub, ivs, denoise_var.get(), clarity_var.get()),
                      daemon=True).start()
 
 

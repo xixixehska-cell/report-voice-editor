@@ -1066,9 +1066,29 @@ def dub_by_script(reporter, dub_path, words, log=print):
     return audio, edited, lines, warn, mids, proj, pts
 
 
+def _edit_dub(reporter, dub_path, out_dir, stem, log, step):
+    """더빙: 원고를 소리에 직접 맞춰 문장마다 마지막으로 끝까지 읽은 곳을 고름"""
+    step(1, "더빙 받아쓰는 중")
+    log("[1] 더빙 원본 분석")
+    words = transcribe(dub_path, "", log)
+    step(1, "원고와 더빙 맞추는 중")
+    audio, edited, lines, warn, mids, proj, dpts = dub_by_script(reporter, dub_path, words, log)
+    rep = list(lines)
+    dub_out = unique_path(os.path.join(out_dir, f"{stem}_자동편집.wav"))
+    save_wav(dub_out, edited)
+    save_project(proj, project_path(dub_out))
+    points = [{"proj": project_path(dub_out) if t is not None else None, "t": t, "text": "더빙 " + x, "warn": w}
+              for t, x, w in dpts]
+    log(f"  더빙 완료 → {os.path.basename(dub_out)} ({len(edited) / SR:.1f}초, 원본 {len(audio) / SR:.1f}초)")
+    rep.append(f"→ {os.path.basename(dub_out)}  ({len(edited) / SR:.1f}초 / 원본 {len(audio) / SR:.1f}초)")
+    rep.append("")
+    return {"rep": rep, "outputs": [dub_out, project_path(dub_out)], "points": points, "warn": warn, "mids": mids}
+
+
 def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise="끄기", iv_clarity="끄기",
                 progress=None, points=None):
-    """progress(단계, 설명): 0 원고 · 1 더빙 · 2 인터뷰 · 3 저장
+    """dub_path·interview_paths 중 하나만 있어도 됨 (더빙만 / 인터뷰만 편집)
+    progress(단계, 설명): 0 원고 · 1 더빙 · 2 인터뷰 · 3 저장
     points: 리스트를 주면 들어볼 곳을 채움 {"proj": 편집정보 경로 또는 None, "t": 편집본 초, "text", "warn"}"""
     step = progress or (lambda i, t: None)
     points = [] if points is None else points
@@ -1076,34 +1096,36 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
     items = parse_script(script_text)
     reporter = [it for it in items if it["type"] == "reporter"]
     quotes = [it for it in items if it["type"] == "interview"]
-    if not reporter:
+    interview_paths = [p for p in interview_paths if p]
+    if not dub_path and not interview_paths:
+        raise RuntimeError("더빙 원본이나 인터뷰 원본 중 하나는 넣어주세요.")
+    if dub_path and not reporter:
         raise RuntimeError("원고에서 기자 문장을 찾지 못했습니다.")
+    if not dub_path and not quotes:
+        # 인터뷰만 편집하는데 ▶ 표시가 없으면 붙여넣은 글 전체를 인용구 하나로 봄
+        body = " ".join(it["text"] for it in items).strip().strip('"“”')
+        if not norm(body):
+            raise RuntimeError("인터뷰 인용구를 붙여넣어 주세요.")
+        quotes = [{"type": "interview", "speaker": "", "text": body}]
     log(f"원고: 기자 문장 {len(reporter)}개, 인터뷰 {len(quotes)}개")
     if not w2v_available():
         raise RuntimeError(f"한국어 음성인식 모델이 없어요: {W2V_DIR}")
-    out_dir = os.path.dirname(dub_path)
-    stem = os.path.splitext(os.path.basename(dub_path))[0]
-    rep = [f"리포트 자동 편집 결과", f"더빙 원본: {os.path.basename(dub_path)}", ""]
+    base = dub_path or interview_paths[0]              # 결과는 이 파일 옆에 저장
+    out_dir = os.path.dirname(base)
+    stem = os.path.splitext(os.path.basename(base))[0]
+    rep = [f"리포트 자동 편집 결과",
+           f"더빙 원본: {os.path.basename(dub_path)}" if dub_path else "더빙: 넣지 않음 (인터뷰만 편집)", ""]
     outputs = []
-
-    # ---------- 더빙: 원고를 소리에 직접 맞춰 문장마다 마지막으로 끝까지 읽은 곳을 고름
-    step(1, "더빙 받아쓰는 중")
-    log("[1] 더빙 원본 분석")
-    words = transcribe(dub_path, "", log)
-    step(1, "원고와 더빙 맞추는 중")
-    audio, edited, lines, warn, mids, proj, dpts = dub_by_script(reporter, dub_path, words, log)
-    rep += lines
-    dub_out = unique_path(os.path.join(out_dir, f"{stem}_자동편집.wav"))
-    save_wav(dub_out, edited)
-    outputs.append(dub_out)
-    save_project(proj, project_path(dub_out))
-    outputs.append(project_path(dub_out))
-    points += [{"proj": project_path(dub_out) if t is not None else None, "t": t, "text": "더빙 " + x, "warn": w}
-               for t, x, w in dpts]
+    warn = mids = 0
+    if dub_path:
+        _dub_part = _edit_dub(reporter, dub_path, out_dir, stem, log, step)
+        rep += _dub_part["rep"]
+        outputs += _dub_part["outputs"]
+        points += _dub_part["points"]
+        warn, mids = _dub_part["warn"], _dub_part["mids"]
+    else:
+        step(1, "더빙 없음")
     step(2, "인터뷰 찾는 중" if quotes and interview_paths else "인터뷰 없음")
-    log(f"  더빙 완료 → {os.path.basename(dub_out)} ({len(edited) / SR:.1f}초, 원본 {len(audio) / SR:.1f}초)")
-    rep.append(f"→ {os.path.basename(dub_out)}  ({len(edited) / SR:.1f}초 / 원본 {len(audio) / SR:.1f}초)")
-    rep.append("")
 
     # ---------- 인터뷰
     if quotes and interview_paths:
@@ -1130,7 +1152,8 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
                 rep.append(f"{qn}. [건너뜀] {q['speaker']}: 넣은 녹취 파일에 없는 말 → 싱크 인터뷰로 보고 파일 안 만듦")
                 rep.append(f"    원고: {q['text'][:40]}{'…' if len(q['text']) > 40 else ''}")
                 log(f"  {q['speaker']} 인용구는 녹취 파일에 없어 건너뜀 (싱크)")
-                points.append({"proj": None, "t": None, "text": f"{q['speaker']} 인용구 · 싱크로 보고 건너뜀",
+                points.append({"proj": None, "t": None, "text": (f"{q['speaker']} 인용구".strip() + (
+                    " · 싱크로 보고 건너뜀" if dub_path else " · 녹취에서 못 찾음")),
                                "warn": False})
                 continue
             p, (pcs, loss, chars), w = best
@@ -1167,9 +1190,9 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
                 what = "순서 바꿔 이어 붙임" if bounds[k][0] < bounds[k - 1][1] else \
                     f"중간 {bounds[k][0] - bounds[k - 1][1]:.1f}초 뺌"
                 points.append({"proj": project_path(o), "t": max(0.0, iinfo[k]["gap_tl"][0] - 1.5),
-                               "text": f"인터뷰 {q['speaker']} · {what}", "warn": False})
+                               "text": f"인터뷰 {q['speaker']}".strip() + f" · {what}", "warn": False})
             if loss > IV_OK:
-                points.append({"proj": project_path(o), "t": 0.0, "text": f"인터뷰 {q['speaker']} · 원고와 덜 맞음",
+                points.append({"proj": project_path(o), "t": 0.0, "text": f"인터뷰 {q['speaker']}".strip() + " · 원고와 덜 맞음",
                                "warn": True})
             n_out += 1
             flag = "OK" if loss <= IV_OK else "확인 필요"
@@ -1208,7 +1231,7 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
 
 
 if __name__ == "__main__":
-    # 명령줄: python report_editor.py 원고.txt 더빙원본 [인터뷰원본 ...]
+    # 명령줄: python report_editor.py 원고.txt 더빙원본(없으면 -) [인터뷰원본 ...]
     script = open(sys.argv[1], encoding="utf-8-sig").read()
-    outs, report = edit_report(script, sys.argv[2], sys.argv[3:])
+    outs, report = edit_report(script, None if sys.argv[2] == "-" else sys.argv[2], sys.argv[3:])
     print(report)
