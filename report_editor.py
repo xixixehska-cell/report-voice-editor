@@ -37,6 +37,9 @@ FADE = 0.008
 # ============================================================ 공통 유틸
 def find_ffmpeg():
     import shutil
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg", "ffmpeg.exe")
+    if os.path.isfile(here):                         # 배포본: 프로그램 폴더 안 ffmpeg
+        return here
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
@@ -49,9 +52,9 @@ def find_ffmpeg():
 
 def speech_chunks(a16, min_gap=0.35, max_len=20.0):
     """16kHz 오디오에서 말하는 구간들 (쉼 min_gap초 이상이면 나눔)"""
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
-    ts = get_speech_timestamps(a16, VadOptions(min_silence_duration_ms=int(min_gap * 1000),
-                                               speech_pad_ms=120, min_speech_duration_ms=200))
+    from vad import get_speech_timestamps
+    ts = get_speech_timestamps(a16, min_silence_duration_ms=int(min_gap * 1000),
+                               speech_pad_ms=120, min_speech_duration_ms=200)
     out = []
     for t in ts:
         s, e = t["start"] / 16000, t["end"] / 16000
@@ -99,10 +102,8 @@ def voice_process(audio, denoise="끄기", clarity="끄기", log=print):
     out = audio
     if denoise in ("약", "중", "강"):
         log(f"  잡음 제거({denoise}) 중...")
-        import torch
         import noise_cleaner as nc
-        out = nc.denoise_tensor(torch.from_numpy(out.copy()).unsqueeze(0), nc.STRENGTH[denoise]).squeeze(0).numpy()
-        out = out.astype(np.float32)
+        out = nc.denoise_array(out.copy(), nc.STRENGTH[denoise]).astype(np.float32)
     if clarity in _CLARITY:
         log(f"  목소리 또렷하게({clarity}) 중...")
         out = _ffmpeg_filter(out, _CLARITY[clarity])
@@ -277,21 +278,29 @@ CTC_OK, CTC_MAYBE = 9.5, 13.0   # 원고 대조 손실(글자당): 이하면 확
 _w2v = None
 
 
+W2V_ONNX = os.path.join(W2V_DIR, "w2v_int8.onnx")   # kresnik/wav2vec2-large-xlsr-korean 을 ONNX로 바꿔 8비트로 압축
+
+
 def w2v_available():
-    return os.path.exists(os.path.join(W2V_DIR, "model.safetensors"))
+    return os.path.exists(W2V_ONNX)
+
+
+def ort_session(path):
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = os.cpu_count() or 4
+    so.log_severity_level = 3
+    return ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
 
 
 class _W2V:
     def __init__(self):
-        import torch
-        from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
-        torch.set_num_threads(os.cpu_count() or 4)
-        self.torch = torch
-        self.proc = Wav2Vec2Processor.from_pretrained(W2V_DIR)
-        self.model = Wav2Vec2ForCTC.from_pretrained(W2V_DIR).eval()
-        self.vocab = self.proc.tokenizer.get_vocab()
+        self.sess = ort_session(W2V_ONNX)
+        self.vocab = json.load(open(os.path.join(W2V_DIR, "vocab.json"), encoding="utf-8"))
+        cfg = json.load(open(os.path.join(W2V_DIR, "config.json"), encoding="utf-8"))
+        self.n_vocab = cfg["vocab_size"]
         self.inv = {v: k for k, v in self.vocab.items()}
-        self.blank = self.proc.tokenizer.pad_token_id
+        self.blank = cfg["pad_token_id"]
         self.delim = self.vocab.get("|", -1)
 
     def logits(self, a16, s, e, ctx=0.5):
@@ -306,9 +315,8 @@ class _W2V:
         seg = np.concatenate([np.zeros(c - len(left), np.float32), left, a16[i0:min(n, i1)],
                               np.zeros(max(0, i1 - n), np.float32), right,
                               np.zeros(c - len(right), np.float32)])
-        x = self.proc(seg, sampling_rate=16000, return_tensors="pt").input_values
-        with self.torch.inference_mode():
-            lg = self.torch.log_softmax(self.model(x).logits[0], -1).numpy()
+        x = (seg - seg.mean()) / np.sqrt(seg.var() + 1e-7)           # 모델 입력 정규화
+        lg = self.sess.run(None, {"x": x[None].astype(np.float32)})[0][0]   # 글자별 log 확률
         fr = len(seg) / 16000 / len(lg)
         k0, k1 = int(round(ctx / fr)), int(round((ctx + (i1 - i0) / 16000) / fr))
         return lg[k0:k1], i0 / 16000, fr
@@ -318,7 +326,7 @@ class _W2V:
     def emissions(self, a16, chunks, log=print):
         """말 조각마다 받아쓰기 + 파일 전체 시간축의 글자 확률표(원고 대조 때 재사용)"""
         T = int(len(a16) / 16000 / self.FR) + 1
-        full = np.full((T, self.model.config.vocab_size), -30.0, np.float16)
+        full = np.full((T, self.n_vocab), -30.0, np.float16)
         full[:, self.blank] = 0.0
         words = []
         for n, (s, e) in enumerate(chunks, 1):

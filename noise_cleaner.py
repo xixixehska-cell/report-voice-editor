@@ -37,6 +37,9 @@ NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # ffmpeg 콘솔창 숨김
 
 # ---------------------------------------------------------------- ffmpeg
 def find_ffmpeg():
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg", "ffmpeg.exe")
+    if os.path.isfile(here):
+        return here
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
@@ -58,8 +61,59 @@ def run_ffmpeg(args):
 
 
 # ---------------------------------------------------------------- model
+# DeepFilterNet3: 신경망은 ONNX(models/dfn3), 특징 계산·합성은 libdf(DeepFilterLib)
+DFN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "dfn3")
 _model = None
 _lock = threading.Lock()
+
+
+class _DFN:
+    def __init__(self):
+        import json
+        import onnxruntime as ort
+        from libdf import DF
+        m = self.meta = json.load(open(os.path.join(DFN_DIR, "dfn3.json"), encoding="utf-8"))
+        self.state = DF(sr=m["sr"], fft_size=m["fft_size"], hop_size=m["hop_size"], nb_bands=m["nb_erb"],
+                        min_nb_erb_freqs=m["min_nb_freqs"])
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = os.cpu_count() or 4
+        so.log_severity_level = 3
+        self.sess = ort.InferenceSession(os.path.join(DFN_DIR, "dfn3.onnx"), so,
+                                         providers=["CPUExecutionProvider"])
+
+    def sr(self):
+        return self.meta["sr"]
+
+    def enhance(self, audio, atten_lim_db=None):
+        """df.enhance.enhance(pad=True)와 같은 계산. audio: float32 1차원"""
+        import numpy as np
+        from libdf import erb, erb_norm, unit_norm
+        m, st = self.meta, self.state
+        n_fft, hop, nb_df, alpha = m["fft_size"], m["hop_size"], m["nb_df"], m["alpha"]
+        orig = len(audio)
+        x = np.pad(audio.astype(np.float32), (0, n_fft))[None]
+        spec = st.analysis(x)                                                  # [1, T, F] 복소수
+        erb_feat = erb_norm(erb(spec, st.erb_widths()), alpha)[:, None].astype(np.float32)
+        sf_ = unit_norm(spec[..., :nb_df], alpha)
+        spec_feat = np.stack([sf_.real, sf_.imag], -1)[:, None].astype(np.float32)
+        spec_r = np.stack([spec.real, spec.imag], -1)[:, None].astype(np.float32)
+        spec_m, coefs = self.sess.run(None, {"spec": spec_r, "erb_feat": erb_feat, "spec_feat": spec_feat})
+        X = spec[0]                                                            # [T, F]
+        C = coefs[0, ..., 0] + 1j * coefs[0, ..., 1]                           # [N, T, Fdf]
+        N, la = m["df_order"], m["df_lookahead"]
+        T = X.shape[0]
+        Xp = np.pad(X[:, :nb_df], ((N - 1 - la, la), (0, 0)))
+        Y = np.zeros((T, nb_df), np.complex64)
+        for k in range(N):                                                     # deep filtering
+            Y += Xp[k:k + T] * C[k]
+        E = spec_m[0, 0, ..., 0] + 1j * spec_m[0, 0, ..., 1]
+        E[:, :nb_df] = Y
+        if atten_lim_db:
+            lim = 10 ** (-abs(atten_lim_db) / 20)
+            E = X * lim + E * (1 - lim)
+        out = st.synthesis(E[None].astype(np.complex64))[0]
+        d = n_fft - hop
+        return out[d:orig + d]
 
 
 def load_model(log=print):
@@ -67,35 +121,27 @@ def load_model(log=print):
     with _lock:
         if _model is None:
             log("모델 불러오는 중... (처음 한 번만)")
-            import df.logger as dflog
-            # git이 없는 PC에서 init_df가 죽는 라이브러리 버그 우회
-            dflog.get_commit_hash = lambda: None
-            dflog.get_branch_name = lambda: None
-            from df.enhance import init_df
-            model, state, _ = init_df(log_level="ERROR")
-            _model = (model, state)
+            _model = _DFN()
     return _model
 
 
-def denoise_tensor(audio, atten_lim_db, progress=None):
-    """audio: torch tensor [1, N] (48kHz). 긴 오디오는 조각 단위로 처리."""
-    import torch
-    from df.enhance import enhance
-    model, state = load_model()
-    sr = state.sr()
-    n = audio.shape[-1]
+def denoise_array(audio, atten_lim_db, progress=None):
+    """audio: float32 1차원 (48kHz). 긴 오디오는 조각 단위로 처리."""
+    import numpy as np
+    model = load_model()
+    sr = model.sr()
+    n = len(audio)
     chunk = int(CHUNK_SEC * sr)
     warm = int(WARMUP_SEC * sr)
-    out = torch.zeros_like(audio)
+    out = np.zeros_like(audio, dtype=np.float32)
     starts = list(range(0, n, chunk))
-    with torch.no_grad():
-        for i, s in enumerate(starts):
-            e = min(n, s + chunk)
-            a, b = max(0, s - warm), min(n, e + warm)
-            seg = enhance(model, state, audio[:, a:b].contiguous(), atten_lim_db=atten_lim_db)
-            out[:, s:e] = seg[:, s - a: s - a + (e - s)]
-            if progress:
-                progress((i + 1) / len(starts))
+    for i, s in enumerate(starts):
+        e = min(n, s + chunk)
+        a, b = max(0, s - warm), min(n, e + warm)
+        seg = model.enhance(audio[a:b], atten_lim_db)
+        out[s:e] = seg[s - a: s - a + (e - s)]
+        if progress:
+            progress((i + 1) / len(starts))
     return out
 
 
@@ -110,9 +156,8 @@ def output_path(src, fmt):
 
 def process_file(src, strength="중", fmt="wav", log=print, progress=None):
     import soundfile as sf
-    import torch
-    model, state = load_model(log)
-    sr = state.sr()
+    model = load_model(log)
+    sr = model.sr()
     dst = output_path(src, fmt)
     with tempfile.TemporaryDirectory() as td:
         raw = os.path.join(td, "in.wav")
@@ -123,8 +168,8 @@ def process_file(src, strength="중", fmt="wav", log=print, progress=None):
         data, _ = sf.read(raw, dtype="float32")
         log(f"  길이 {len(data) / sr / 60:.1f}분, 소음 제거 중...")
         # 2) DeepFilterNet 소음 제거
-        enh = denoise_tensor(torch.from_numpy(data).unsqueeze(0), STRENGTH[strength], progress)
-        sf.write(cleaned, enh.squeeze(0).numpy(), sr, subtype="FLOAT")
+        enh = denoise_array(data.astype('float32'), STRENGTH[strength], progress)
+        sf.write(cleaned, enh, sr, subtype="FLOAT")
         # 3) 음량 정리(듣기 편한 크기, 피크 방지) 후 저장
         af = "loudnorm=I=-16:TP=-1.5:LRA=11"
         codec = ["-c:a", "pcm_s16le", "-ar", str(sr)] if fmt == "wav" else \

@@ -2,13 +2,18 @@
 
 방송 리포트 원고를 붙여넣고 더빙·인터뷰 녹음 원본을 넣으면, **원고에 맞춰 녹음을 자동으로 잘라 붙여주는** 윈도우용 프로그램입니다.
 
-- **더빙**: 문장마다 여러 번 다시 읽은 녹음에서, 원고와 맞는 마지막 테이크만 골라 자연스러운 쉼으로 이어 붙입니다.
+- **더빙**: 문장마다 여러 번 다시 읽은 녹음에서 원고와 맞는 마지막 테이크만 골라, 자연스러운 쉼으로 이어 붙입니다.
 - **인터뷰**: 원고에 들어간 인용구만 녹취에서 찾아 발췌합니다. 말 순서가 원고와 달라도 문장 단위로 찾아 붙이고, 중간의 추임새는 자연스러운 범위에서 남깁니다. 녹취에 없는 인용구(싱크)는 건너뜁니다.
 - **소리 다듬기**: 인터뷰에 잡음 제거·목소리 또렷하게를 단계별(끄기/약/중/강)로 적용할 수 있습니다.
 - **파형 편집**: 결과를 파형으로 보며 문장 길이, 쉼, 자른 곳을 직접 고치고 다시 저장할 수 있습니다.
-- 모든 처리는 **내 PC 안에서만** 이뤄집니다. 녹음이 외부로 전송되지 않습니다.
+- 모든 처리는 **내 PC 안에서만** 합니다. 녹음을 외부로 보내지 않습니다.
 
 원본 녹음은 건드리지 않고, 결과는 더빙 원본과 같은 폴더에 새 파일로 저장합니다.
+
+## 바로 쓰기 (설치 없음)
+
+[Releases](https://github.com/xixixehska-cell/report-voice-editor/releases)에서 `리포트 음성 편집기.zip`(약 460MB)을 받아 압축을 풀고,
+`바탕화면에 바로가기 만들기.bat`을 실행하면 됩니다. 파이썬·ffmpeg·모델이 모두 들어 있습니다.
 
 ## 원고 형식
 
@@ -27,17 +32,17 @@
 - `▶ 이름 / 소속` 다음 줄이 그 사람의 인터뷰 인용구입니다. 전화 인터뷰 `(☎)` 표시는 이름에서 빠집니다.
 - `[ … ]`, `영상편집`, `그래픽` 같은 줄은 무시합니다.
 
-## 설치 (Windows)
+## 소스로 실행 (Windows)
 
-1. [Python 3.11](https://www.python.org/downloads/) 설치 (설치할 때 *Add python.exe to PATH* 체크)
-2. [ffmpeg](https://ffmpeg.org/download.html) 설치 — 명령 프롬프트에서 `winget install Gyan.FFmpeg` 로도 설치할 수 있습니다.
-3. 이 폴더에서 필요한 라이브러리 설치
+1. [Python 3.11](https://www.python.org/downloads/) 설치 (*Add python.exe to PATH* 체크)
+2. [ffmpeg](https://ffmpeg.org/download.html) 설치 — `winget install Gyan.FFmpeg` 로도 됩니다. (또는 `ffmpeg/ffmpeg.exe`에 두기)
+3. 라이브러리 설치 (약 120MB)
 
    ```
    pip install -r requirements.txt
    ```
 
-4. 한국어 음성인식 모델 내려받기 (약 1.2GB, 한 번만)
+4. 한국어 음성인식 모델 내려받기 (약 360MB, 한 번만)
 
    ```
    python setup_model.py
@@ -49,24 +54,39 @@
    pythonw report_editor_gui.py
    ```
 
-   바탕화면에 바로가기를 만들려면 대상에 `pythonw.exe 경로` + `report_editor_gui.py 경로`를 넣고, 아이콘은 `app_icon.ico`를 고르면 됩니다.
+## 가볍게 만든 방법
+
+처음에는 PyTorch(850MB)와 원본 음성인식 모델(1.2GB)로 돌렸지만, 지금은 둘 다 [ONNX Runtime](https://onnxruntime.ai)으로 바꿨습니다.
+
+| | 처음 | 지금 |
+|---|---|---|
+| 음성인식 모델 | 1.2GB | 358MB (8비트 압축) |
+| 실행 엔진 | PyTorch 850MB | ONNX Runtime 52MB |
+| 잡음 제거 모델 | PyTorch 안 | 9MB |
+| 처리 시간 (3분 30초 더빙 + 인터뷰) | 6분 13초 | 1분 23초 |
+
+리포트 4건으로 비교했을 때 고른 테이크·자른 위치가 모두 같았습니다(66문장, 위치 차 0.000초).
+변환 방법은 `tools/`에 있습니다 (개발용, PyTorch 필요).
 
 ## 파일
 
 | 파일 | 내용 |
 |---|---|
 | `report_editor_gui.py` | 메인 화면 |
-| `report_editor.py` | 원고 해석, 음성 정렬, 자르기·붙이기 |
+| `report_editor.py` | 원고 해석, 원고-음성 맞추기, 자르기·붙이기 |
 | `review_window.py` | 파형 편집 화면 |
-| `noise_cleaner.py` | 잡음 제거 (DeepFilterNet) |
-| `setup_model.py` | 음성인식 모델 내려받기 |
+| `noise_cleaner.py` | 잡음 제거 (DeepFilterNet3, ONNX) |
+| `vad.py` | 말소리 구간 찾기 (Silero VAD) |
+| `models/` | 잡음 제거·말소리 구간 모델, 음성인식 글자표 (음성인식 모델 본체는 setup_model.py로) |
+| `tools/` | 모델 변환 스크립트 (개발용) |
 
 ## 사용한 오픈소스
 
-- 음성인식: [kresnik/wav2vec2-large-xlsr-korean](https://huggingface.co/kresnik/wav2vec2-large-xlsr-korean)
-- 잡음 제거: [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)
-- 음성 구간 찾기: [faster-whisper](https://github.com/SYSTRAN/faster-whisper)의 Silero VAD
-- 그 밖에 PyTorch, Hugging Face Transformers, ffmpeg, tkinterdnd2
+- 음성인식: [kresnik/wav2vec2-large-xlsr-korean](https://huggingface.co/kresnik/wav2vec2-large-xlsr-korean) — ONNX 변환·8비트 압축해 사용
+- 잡음 제거: [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache-2.0)
+- 말소리 구간: [Silero VAD](https://github.com/snakers4/silero-vad) (MIT), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT)의 vad.py 일부
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), NumPy, soundfile, tkinterdnd2
+- 배포 zip에 든 [ffmpeg](https://ffmpeg.org)는 GPL v3 빌드(gyan.dev)입니다.
 
 각 프로젝트의 라이선스를 따릅니다.
 

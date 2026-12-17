@@ -1,0 +1,1 @@
+{"sr": 48000, "fft_size": 960, "hop_size": 480, "nb_erb": 32, "min_nb_freqs": 2, "nb_df": 96, "alpha": 0.99, "df_order": 5, "df_lookahead": 2, "post_filter": false, "post_filter_beta": 0.02}
