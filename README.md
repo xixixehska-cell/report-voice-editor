@@ -5,7 +5,9 @@
 - **더빙**: 문장마다 여러 번 다시 읽은 녹음에서 원고와 맞는 마지막 테이크만 골라, 자연스러운 쉼으로 이어 붙입니다.
 - **인터뷰**: 원고에 들어간 인용구만 녹취에서 찾아 발췌합니다. 말 순서가 원고와 달라도 문장 단위로 찾아 붙이고, 중간의 추임새는 자연스러운 범위에서 남깁니다. 녹취에 없는 인용구(싱크)는 건너뜁니다.
 - **소리 다듬기**: 인터뷰에 잡음 제거·목소리 또렷하게를 단계별(끄기/약/중/강)로 적용할 수 있습니다.
-- **파형 편집**: 결과를 파형으로 보며 문장 길이, 쉼, 자른 곳을 직접 고치고 다시 저장할 수 있습니다.
+- **편집 화면**: 리포트마다 편집 창이 따로 열려, 원고와 파형을 나란히 보며 테이크·쉼·자른 곳을 고치고 저장합니다. 처리하는 동안 입력 창에 다음 리포트를 넣어 둘 수 있습니다.
+- **다시 읽은 녹음 추가**: 문장을 따로 다시 녹음한 파일을 그 문장의 새 테이크로 넣을 수 있습니다.
+- **숫자 확인**: 원고의 숫자·기호(4.00~4.25%, 3~4개월, 3명 등)는 읽는 방법이 여러 가지라 후보를 만들어 녹음과 가장 잘 맞는 읽기를 고릅니다. 숫자가 든 문장은 모두 '들어볼 곳'에 올리고, 원고와 다른 숫자로 읽은 것 같으면 녹음에서 들린 숫자와 함께 경고합니다.
 - **더빙만 / 인터뷰만**: 둘 중 하나만 넣어도 됩니다. 인터뷰만 편집할 때는 원고 전체나 인용구만 붙여넣으면 됩니다.
 - 모든 처리는 **내 PC 안에서만** 합니다. 녹음을 외부로 보내지 않습니다.
 
@@ -56,7 +58,10 @@
 5. 실행
 
    ```
-   pythonw report_editor_gui.py
+   pythonw report_editor_app.py
+   ```
+   새 화면은 Edge WebView2를 씁니다(Windows 10/11에 대부분 깔려 있음). 없으면 예전 화면(`report_editor_gui.py`)이 열립니다.
+   ```
    ```
 
 ## 가볍게 만든 방법
@@ -77,9 +82,12 @@
 
 | 파일 | 내용 |
 |---|---|
-| `report_editor_gui.py` | 메인 화면 |
+| `report_editor_app.py` | 실행 파일 (새 화면 창) |
+| `app_server.py` | 새 화면과 엔진을 잇는 부분 (이 PC 안에서만 열림) |
+| `web/` | 새 화면 (HTML·CSS·JS) |
+| `report_editor_gui.py` | 예전 화면 (WebView2가 없을 때) |
 | `report_editor.py` | 원고 해석, 원고-음성 맞추기, 자르기·붙이기 |
-| `review_window.py` | 파형 편집 화면 |
+| `review_window.py` | 예전 화면의 파형 편집 |
 | `noise_cleaner.py` | 잡음 제거 (DeepFilterNet3, ONNX) |
 | `vad.py` | 말소리 구간 찾기 (Silero VAD) |
 | `models/` | 잡음 제거·말소리 구간 모델, 음성인식 글자표 (음성인식 모델 본체는 setup_model.py로) |
@@ -91,6 +99,7 @@
 - 잡음 제거: [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT/Apache-2.0)
 - 말소리 구간: [Silero VAD](https://github.com/snakers4/silero-vad) (MIT), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT)의 vad.py 일부
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), NumPy, soundfile, tkinterdnd2
+- 새 화면: [pywebview](https://github.com/r0x0r/pywebview) (BSD-3), [pythonnet](https://github.com/pythonnet/pythonnet) (MIT), 글꼴 [Pretendard](https://github.com/orioncactus/pretendard) (OFL)
 - 배포 zip에 든 [ffmpeg](https://ffmpeg.org)는 GPL v3 빌드(gyan.dev)입니다.
 
 각 프로젝트의 라이선스를 따릅니다.

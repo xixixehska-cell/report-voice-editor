@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>리포트 음성 편집기</title>
+
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="start.css">
+<link rel="stylesheet" href="look.css">
+<link rel="stylesheet" href="stage.css">
+</head>
+<body>
+<div class="app">
+  <header class="toolbar">
+    <div class="toolbar-left">
+      <img id="app-icon" class="app-icon" src="icon.png" alt="" width="26" height="26">
+      <div id="doc-title" class="doc-title"></div>
+      <div id="doc-status" class="doc-status">준비 중</div>
+    </div>
+    <div class="toolbar-right">
+      <button id="undo" class="btn-icon" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기" disabled>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3.5 6.5H10a3.5 3.5 0 1 1 0 7H7.5"/>
+          <path d="M6 4L3.5 6.5L6 9"/>
+        </svg>
+      </button>
+      <button id="redo" class="btn-icon" title="다시 실행 (Ctrl+Shift+Z)" aria-label="다시 실행" disabled>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.5 6.5H6a3.5 3.5 0 1 0 0 7h2.5"/>
+          <path d="M10 4l2.5 2.5L10 9"/>
+        </svg>
+      </button>
+      <div class="toolbar-sep"></div>
+      <button id="change-input" type="button" title="다른 리포트를 넣는 처음 화면을 앞으로">
+        <span class="replay-label">새 리포트</span>
+      </button>
+      <button id="save" type="button" class="btn-primary">저장</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="script-pane" aria-label="원고">
+      <div class="script-bar">
+        <div class="script-bar-inner">
+          <div class="issue-nav">
+            <span id="issue-dot" class="issue-dot-inline"></span>
+            <button id="issue-count" type="button" title="확인할 곳 목록 보기"></button>
+            <span class="issue-arrows">
+              <button id="prev-issue" class="btn-icon" title="이전 확인할 곳" aria-label="이전 확인할 곳">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10 3.5L5.5 8L10 12.5"/>
+                </svg>
+              </button>
+              <button id="next-issue" class="btn-icon" title="다음 확인할 곳" aria-label="다음 확인할 곳">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 3.5L10.5 8L6 12.5"/>
+                </svg>
+              </button>
+            </span>
+          </div>
+          <div class="demo-note"></div>
+        </div>
+      </div>
+      <div id="script-scroll" class="script-scroll">
+        <div id="script-paper" class="script-paper"></div>
+      </div>
+    </section>
+
+    <aside id="inspector" class="inspector" aria-label="속성"></aside>
+  </main>
+
+  <section class="timeline" aria-label="타임라인">
+    <div class="transport">
+      <div class="transport-files"><div id="file-tabs" class="file-tabs" role="tablist" aria-label="출력 파일"></div></div>
+      <div class="transport-play">
+        <button id="prev-line" class="btn-icon" title="이전 문장 (←)" aria-label="이전 문장">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 3.5v9"/>
+            <path d="M12.5 4L6.5 8l6 4V4z"/>
+          </svg>
+        </button>
+        <button id="play" class="btn-play" title="재생 / 멈춤 (Space)" aria-label="재생">
+          <svg id="play-icon" width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M4.5 3.2L12.8 8l-8.3 4.8V3.2z"/>
+          </svg>
+        </button>
+        <button id="next-line" class="btn-icon" title="다음 문장 (→)" aria-label="다음 문장">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12.5 3.5v9"/>
+            <path d="M3.5 4l6 4-6 4V4z"/>
+          </svg>
+        </button>
+        <div id="time-readout" class="time-readout tabular">0:00.0 <span>/ 0:00.0</span></div>
+      </div>
+      <div class="transport-right">
+        <button id="keys-help" class="btn-secondary" type="button" aria-expanded="false">단축키</button>
+        <input id="zoom-slider" class="zoom-slider" type="range" min="1" max="6" step="0.1" value="1" aria-label="타임라인 확대">
+        <button id="zoom-fit" class="btn-secondary" type="button">전체</button>
+      </div>
+    </div>
+    <div class="tl-body">
+      <div id="sel-bar" class="sel-bar" hidden><span id="sel-len" class="tabular"></span><button id="sel-play">듣기</button><button id="sel-cut">지우기</button></div>
+      <div id="tl-viewport" class="tl-viewport">
+        <div id="tl-space" class="tl-space"><canvas id="tl-canvas" class="tl-canvas"></canvas></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script src="start.js"></script>
+<script src="save.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

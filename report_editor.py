@@ -6,6 +6,7 @@
 - 문장별로 어떤 테이크를 썼는지, 확인이 필요한 곳은 어디인지 편집 리포트로 남김
 """
 import glob
+import itertools
 import json
 import os
 import re
@@ -28,6 +29,7 @@ OK_SCORE = 0.85         # 이보다 낮으면 리포트에 '확인 필요' 표�
 LATE_BONUS = 0.10       # 점수가 비슷하면 나중 테이크를 고르도록 주는 가산점
 GAP_SEC = 1.20          # 문장 사이 추가 간격(룸톤). 앞뒤 여유 포함 실제 쉼은 약 1.35초 (손편집 16건 중앙값)
 PRE_PAD, POST_PAD = 0.05, 0.10
+EXTRA_SEP = 1.0                  # 나중에 넣은 녹음 앞에 두는 빈 자리(초)
 END_PAD = 1.0                    # 마지막 인사 뒤 여백(초)
 PAUSE_MAX = 1.8                 # 이어 읽은 곳의 원래 쉼은 살리되 이보다 길면 줄임
 PAUSE_CUT_MIN, PAUSE_CUT_MAX = 1.1, 1.5   # 다시 읽느라 끊긴 곳의 쉼 범위
@@ -144,8 +146,69 @@ def processed_audio(path, denoise="끄기", clarity="끄기", log=print):
 
 
 def project_audio(proj, log=print):
-    """편집 정보가 쓰는 소리 (인터뷰는 잡음 제거·또렷하게 설정 반영)"""
-    return processed_audio(proj["dub"], proj.get("denoise", "끄기"), proj.get("clarity", "끄기"), log)
+    """편집 정보가 쓰는 소리 (인터뷰는 잡음 제거·또렷하게 설정 반영).
+    나중에 넣은 녹음(extra)은 원본 뒤에 EXTRA_SEP초 띄워 이어 둠 → 테이크 시간이 한 줄로 이어짐"""
+    audio = processed_audio(proj["dub"], proj.get("denoise", "끄기"), proj.get("clarity", "끄기"), log)
+    parts = [audio]
+    for x in proj.get("extra", []):
+        parts += [np.zeros(int(EXTRA_SEP * SR), np.float32), load_audio(x["file"]) * np.float32(x.get("gain", 1.0))]
+    return np.concatenate(parts) if len(parts) > 1 else audio
+
+
+def project_cutter(proj, log=print):
+    """편집 정보로 Cutter 만들기. 조용함 기준·룸톤은 넣은 녹음과 상관없이 원본에서만 잼"""
+    audio = project_audio(proj, log)
+    return Cutter(audio, proj["extra"][0]["at"] - EXTRA_SEP if proj.get("extra") else None)
+
+
+def without_unused_recordings(proj):
+    """저장할 편집 정보에서, 넣었다가 쓰지 않기로 한 녹음을 뺌 (뒤에서부터. 중간 것을 빼면 시간이 어긋남)"""
+    p = json.loads(json.dumps(proj))
+    while p.get("extra"):
+        at = p["extra"][-1]["at"]
+        picks = [(s, s["take"] if s["take"] is not None else s.get("drop_take")) for s in p["sentences"]]
+        if any(k is not None and s["takes"][k]["s"] >= at for s, k in picks):
+            break
+        p["extra"].pop()
+        p["units"] = [u for u in p["units"] if u[0] < at - EXTRA_SEP]
+        for s in p["sentences"]:
+            s["takes"] = [t for t in s["takes"] if t["s"] < at]
+    return p
+
+
+def add_recording(proj, k, path, log=print):
+    """k번 문장에 다시 읽은 녹음을 테이크로 넣음. 반환: 넣은 테이크 번호 (편집 정보 proj를 고침)"""
+    sent = proj["sentences"][k]
+    new = load_audio(path)
+    cut = Cutter(new)
+    units = cut.units()
+    if not units:
+        raise RuntimeError("이 파일에는 말소리가 없습니다.")
+    m = get_w2v(log)
+    em = w2v_emissions(path, log)
+    picks, _ = pick_readings(m, m.rel_table(em), units, [sent["text"]], len(new) / SR, log, em=em)
+    s, e, loss, drops = picks[0][:4] if picks[0] else (units[0][0], units[-1][1], CTC_MAYBE + 1, ())
+    nums = [{"expr": nm[0], "read": nm[1], "margin": ck[0], "heard": ck[1] if ck[0] > NUM_MARGIN else None}
+            for nm, ck in zip(picks[0][4], picks[0][5])] if picks[0] else []
+    main = project_audio(proj, log)
+    at = len(main) / SR + EXTRA_SEP
+
+    def level(x):
+        hop = SR // 100
+        n = len(x) // hop
+        return np.percentile(10 * np.log10((x[:n * hop].reshape(n, hop) ** 2).mean(1) + 1e-10), 90)
+    gain = 10 ** ((level(main) - level(new)) / 20)              # 크기를 원래 더빙에 맞춤 (피크 -1dB 안)
+    gain = float(min(gain, 0.89 / max(float(np.abs(new).max()), 1e-4)))
+    proj.setdefault("extra", []).append({"file": path, "at": at, "gain": gain})
+    proj["units"].append([at - EXTRA_SEP * 0.6, at - EXTRA_SEP * 0.4])     # 사이 표시: 앞뒤 녹음의 쉼이 이어져 보이지 않게
+    n0 = len(proj["units"])
+    proj["units"] += [[a + at, b + at] for a, b in units]
+    words = transcribe(path, "", log)
+    sent["takes"].append({"s": s + at, "e": e + at, "loss": loss, "drops": [u + n0 for u in drops], "file": path,
+                          "nums": nums,
+                          "drop_text": {str(u + n0): "".join(w["w"] for w in words if w["e"] > units[u][0]
+                                                             and w["s"] < units[u][1]).strip() for u in drops}})
+    return len(sent["takes"]) - 1
 
 
 def save_wav(path, audio):
@@ -196,16 +259,137 @@ def num_ko(n):
 
 def norm(text):
     """비교용 정규화: 숫자·영문을 한글 읽기로, 공백·문장부호 제거"""
-    t = text.lower().replace("%", "퍼센트")
+    t = text.lower()
     t = re.sub(r"(?<=\d),(?=\d{3})", "", t)
+    t = re.sub(r"%\s*p(?![a-z])", "%포인트", t)
+    # 범위: 4.00~4.25% → 4.00% 에서 4.25%  (뒤 숫자의 % 단위를 앞 숫자에도 붙여 읽음)
+    t = re.sub(r"(\d+(?:\.\d+)?)\s*[~∼～〜]\s*(\d+(?:\.\d+)?)\s*(%?)",
+               lambda m: f"{m.group(1)}{m.group(3)}에서{m.group(2)}{m.group(3)}", t)
+    t = t.replace("%", "퍼센트")
 
     def dec(m):
-        a, b = m.group(1), m.group(2)
-        return num_ko(int(a)) + "점" + "".join(_DIG[int(c)] for c in b)
+        a, b = m.group(1), m.group(2).rstrip("0")          # 4.00 → 사, 4.50 → 사점오
+        return num_ko(int(a)) + ("점" + "".join(_DIG[int(c)] for c in b) if b else "")
     t = re.sub(r"(\d+)\.(\d+)", dec, t)
     t = re.sub(r"\d+", lambda m: num_ko(int(m.group())), t)
     t = re.sub(r"[a-z]", lambda m: _LAT[m.group()], t)
     return re.sub(r"[^가-힣]", "", t)
+
+
+# ============================================================ 숫자 읽기 후보
+# 원고의 숫자 표기는 읽는 방법이 여러 가지(4.00 → 사/사점영영, 3~4개월 → 삼에서 사/삼사, 3명 → 삼/세).
+# 한 가지로 정해 두지 않고 후보를 여러 개 만들어, 녹음과 가장 잘 맞는 읽기를 고름
+_NAT1 = ["", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉"]
+_NAT10 = ["", "열", "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"]
+_COUNTER = re.compile(r"\s*(명|개(?!월)|달|살|시간|시|마리|번|가지|곳|군데|사람|척|대|권|잔|병|벌|배|채|그루|분)")
+_NUM = r"\d[\d,]*(?:\.\d+)?"
+_UNIT = r"%\s*p(?![a-zA-Z])|%\s*포인트|%"
+_NUM_RE = re.compile(rf"({_NUM})(?:\s*({_UNIT}))?(?:\s*[~∼～〜]\s*({_NUM})(?:\s*({_UNIT}))?)?")
+NUM_EXPR_MAX = 8          # 숫자 표기 하나당 후보 수
+NUM_VARIANTS_MAX = 24     # 문장 하나당 후보 수 (넘으면 표기 하나씩만 바꿔 봄)
+VARIANT_PAD = 3.0         # 숫자 후보를 맞춰 볼 범위: 기본 읽기로 찾은 자리 앞뒤 (초)
+IV_NUM_VARIANTS = 6       # 인터뷰 인용구 후보 수 (인용구 찾기는 녹취 전체를 보므로 적게)
+
+
+def _num_reads(x, counter):
+    x = x.replace(",", "")
+    if "." in x:
+        a, b = x.split(".", 1)
+        a, bs = num_ko(int(a)), b.rstrip("0")
+        dig = "".join
+        out = [a + ("점" + dig(_DIG[int(c)] for c in bs) if bs else ""), a + "점" + dig(_DIG[int(c)] for c in b)]
+        if a == "영":
+            out += [o.replace("영점", "공점", 1) for o in out]
+    else:
+        n = int(x)
+        out = [num_ko(n)]
+        if counter and 0 < n < 100:                     # 세 명, 두 달 (고유어)
+            t, o = divmod(n, 10)
+            out.append("스무" if n == 20 else _NAT10[t] + _NAT1[o])
+    return list(dict.fromkeys(out))
+
+
+def _unit_reads(u):
+    if not u:
+        return [""]
+    return ["퍼센트", "프로"] if re.sub(r"\s", "", u) == "%" else ["퍼센트포인트", "포인트", "프로포인트"]
+
+
+def _expr_reads(m, after):
+    """숫자 표기 하나 → 읽기 후보 (앞의 것일수록 흔한 읽기)"""
+    a, ua, b, ub = m.groups()
+    counter = bool(_COUNTER.match(after))
+    out = []                                            # (우선순위, 읽기)
+    if b is None:
+        for i, u in enumerate(_unit_reads(ua)):
+            for j, x in enumerate(_num_reads(a, counter)):
+                out.append((2 * i + j, x + u))
+    else:
+        U = _unit_reads(ub or ua)
+        for i, u in enumerate(U):
+            for j, x in enumerate(_num_reads(a, counter)):
+                for k, y in enumerate(_num_reads(b, counter)):
+                    forms = [f"{x}{u}에서 {y}{u}", f"{x}에서 {y}{u}", f"{x} {y}{u}"] if u else \
+                        [f"{x}에서 {y}", f"{x} {y}"]
+                    out += [(2 * i + j + k + f, r) for f, r in enumerate(forms)]
+    out.sort(key=lambda p: p[0])
+    return list(dict.fromkeys(r for _, r in out))[:NUM_EXPR_MAX]
+
+
+def number_rivals(ex, rd, after=""):
+    """숫자 표기에서 한 자리만 바꾼 경쟁 후보 {표기: 읽기} (같은 방식으로 읽음). 녹음이 이쪽과 더 맞으면 잘못 읽은 것"""
+    m = _NUM_RE.fullmatch(ex)
+    if not m:
+        return {}
+    reads = _expr_reads(m, after)
+    idx = reads.index(rd) if rd in reads else 0
+    out = {}
+    for i, ch in enumerate(ex):
+        if not ch.isdigit():
+            continue
+        for d in "0123456789":
+            if d == ch:
+                continue
+            ex2 = ex[:i] + d + ex[i + 1:]
+            m2 = _NUM_RE.fullmatch(ex2)
+            if m2:
+                r2 = _expr_reads(m2, after)
+                if r2 and r2[min(idx, len(r2) - 1)] != rd:
+                    out[ex2] = r2[min(idx, len(r2) - 1)]
+    return out
+
+
+def number_variants(text):
+    """원고 문장 → [(숫자를 한글 읽기로 바꾼 문장, [(원고 표기, 읽기, 앞뒤 포함 확인용 글)])]. 첫째가 기본 읽기.
+    숫자가 없으면 [(text, [])]"""
+    ms = list(_NUM_RE.finditer(text))
+    if not ms:
+        return [(text, [])]
+    opts = [_expr_reads(m, text[m.end():]) for m in ms]
+    total = 1
+    for o in opts:
+        total *= len(o)
+    if total <= NUM_VARIANTS_MAX:
+        combos = list(itertools.product(*[range(len(o)) for o in opts]))
+    else:
+        combos = [(0,) * len(opts)] + [tuple(j if x == i else 0 for x in range(len(opts)))
+                                       for i, o in enumerate(opts) for j in range(1, len(o))]
+    out = []
+    for c in combos:
+        vt, pos, spans = "", 0, []
+        for m, o, j in zip(ms, opts, c):
+            vt += text[pos:m.start()]
+            spans.append((m.group(0).strip(), o[j], len(vt), len(vt) + len(o[j]), text[m.end():m.end() + 6]))
+            vt += o[j]
+            pos = m.end()
+        vt += text[pos:]
+        info = []
+        for ex, rd, a, b, after in spans:
+            pre = re.sub(r"[^가-힣a-zA-Z0-9]", "", vt[:a])[-6:]          # 앞뒤 몇 글자를 붙여 자리를 잡음
+            post = re.sub(r"[^가-힣a-zA-Z0-9]", "", vt[b:])[:4]
+            info.append((ex, rd, pre, post, after))
+        out.append((vt, info))
+    return out
 
 
 # ============================================================ 원고 해석
@@ -412,6 +596,54 @@ class _W2V:
         return lg - lg.max(1, keepdims=True)
 
     def readings(self, R, units, text, lo, hi, drop_pen=4.0, pen=0.1):
+        """숫자 읽기 후보마다 찾아서 합침. 반환: [(시작초, 끝초, 글자당 손실, 건너뛴 덩어리, 숫자 [(표기, 읽기, 확인용 글)])]"""
+        vs = number_variants(text)
+        first = self._readings1(R, units, vs[0][0], lo, hi, drop_pen, pen, maxloss=2 * CTC_MAYBE)
+        allc = [r + (vs[0][1],) for r in first if r[2] <= CTC_MAYBE]
+        if len(vs) > 1:
+            # 다른 후보는 숫자만 다르고 나머지 글자는 같음 → 기본 읽기로 찾은 자리 앞뒤만 맞춰 봄
+            regions = []
+            near = [r for r in first if r[2] <= CTC_MAYBE] or sorted(first, key=lambda r: r[2])[:1]   # 잘 맞은 자리만
+            for r in near[:3]:
+                a, b = max(lo, r[0] - VARIANT_PAD), min(hi, r[1] + VARIANT_PAD)
+                for k, (x, y) in enumerate(regions):
+                    if a <= y and b >= x:
+                        regions[k] = (min(a, x), max(b, y))
+                        break
+                else:
+                    regions.append((a, b))
+            if not regions:                                  # 기본 읽기로 자리를 못 찾으면 전체에서
+                regions = [(lo, hi)]
+            for vt, info in vs[1:]:
+                for a, b in regions:
+                    allc += [r + (info,) for r in self._readings1(R, units, vt, a, b, drop_pen, pen)]
+        allc.sort(key=lambda r: r[2])
+        out = []
+        for c in allc:                                      # 겹치지 않는 것만 (손실 낮은 것부터)
+            if all(c[1] <= o[0] or c[0] >= o[1] for o in out):
+                out.append(c)
+        return out
+
+    def num_check(self, em, nm, s, e):
+        """테이크 [s, e]에서 숫자를 원고대로 읽었는지: 한 자리 바꾼 경쟁 후보와 비교.
+        반환: (차이, 더 잘 맞는 경쟁 표기 또는 None). 차이 > NUM_MARGIN 이면 다르게 읽었을 가능성"""
+        ex, rd, pre, post, after = nm
+        s0, e0 = max(0.0, s - 0.2), e + 0.2
+
+        def total(reading):
+            txt = pre + reading.replace(" ", "") + post
+            r = self.align(em, txt, s0, e0)
+            n = len([c for c in norm(txt) if c in self.vocab])
+            return r[2] * n if r else 1e9
+        own = total(rd)
+        best, best_ex = 1e9, None
+        for ex2, rd2 in number_rivals(ex, rd, after).items():
+            v = total(rd2)
+            if v < best:
+                best, best_ex = v, ex2
+        return round(float(own - best), 2), best_ex
+
+    def _readings1(self, R, units, text, lo, hi, drop_pen=4.0, pen=0.1, maxloss=None):
         """문장 text를 [lo, hi]초 안에서 읽은 곳들.
         units: 말 덩어리 [(시작초, 끝초)]. 덩어리를 통째로 건너뛸 수 있음(=멈췄다 다시 읽은 앞쪽).
         반환: [(시작초, 끝초, 글자당 손실, 건너뛴 덩어리 번호 tuple)] (겹치지 않게, 손실 낮은 순)"""
@@ -489,7 +721,7 @@ class _W2V:
         cands.sort(key=lambda c: c[0])
         out = []
         for c in cands:                                     # 겹치지 않는 것만
-            if c[0] > CTC_MAYBE:
+            if c[0] > (CTC_MAYBE if maxloss is None else maxloss):
                 break
             if all(c[2] <= o[1] or c[1] >= o[2] for o in out):
                 out.append(c)
@@ -671,19 +903,21 @@ def transcribe(path, hint="", log=print, mode=None):
 
 # ============================================================ 자르는 위치 다듬기
 class Cutter:
-    def __init__(self, audio):
+    def __init__(self, audio, base=None):
+        """base: 원본이 끝나는 초. 뒤에 다른 녹음을 이어 둔 경우 기준은 앞부분에서만 잼"""
         self.a = audio
         hop = SR // 100                                     # 10ms
         n = len(audio) // hop
         fr = audio[:n * hop].reshape(n, hop)
         self.db = 10 * np.log10((fr ** 2).mean(1) + 1e-10)
-        floor = np.percentile(self.db, 10)
-        peak = np.percentile(self.db, 98)
+        self.nb = len(self.db) if base is None else min(len(self.db), int(base * 100))
+        floor = np.percentile(self.db[:self.nb], 10)
+        peak = np.percentile(self.db[:self.nb], 98)
         self.thr = max(floor + 8, peak - 38)
         # 룸톤: 가장 조용한 0.5초 구간
         w = 50
-        if n > w:
-            mov = np.convolve(self.db, np.ones(w) / w, "valid")
+        if self.nb > w:
+            mov = np.convolve(self.db[:self.nb], np.ones(w) / w, "valid")
             k = int(np.argmin(mov))
             self.room = audio[k * hop:(k + w) * hop].copy()
         else:
@@ -830,9 +1064,16 @@ class Cutter:
 LATE_MARGIN = 1.0   # 끝까지 읽은 시도들 중 손실이 최선+이 값 안이면 가장 나중 것을 고름
 
 
-def pick_readings(m, R, units, texts, dur, log=print):
-    """문장마다 '끝까지 제대로 읽은 마지막 시도'.
-    반환: (고른 것 [(시작, 끝, 손실, 건너뛴 덩어리) 또는 None], 문장별 후보 테이크 목록(시간순))"""
+NUM_MARGIN = 2.0  # 한 자리 바꾼 숫자가 원고 숫자보다 이만큼 더 잘 맞으면 다르게 읽었을 수 있음 → 확인 필요
+
+
+def r_has_num(rs):
+    return any(r[4] for r in rs)
+
+
+def pick_readings(m, R, units, texts, dur, log=print, em=None):
+    """문장마다 '끝까지 제대로 읽은 마지막 시도'. 숫자가 있으면 숫자를 맞게 읽은 테이크를 먼저 봄
+    반환: (고른 것 [(시작, 끝, 손실, 건너뛴 덩어리, 숫자, 숫자 손실들) 또는 None], 문장별 후보 테이크 목록(시간순))"""
     out, alts, lo = [], [], 0.0
     for k, t in enumerate(texts):
         hi = dur
@@ -842,12 +1083,18 @@ def pick_readings(m, R, units, texts, dur, log=print):
                 hi = min(r[0] for r in nxt) + 0.3
         rs = m.readings(R, units, t, lo, min(hi, lo + 150))
         ok = [r for r in rs if r[2] <= CTC_OK] or [r for r in rs if r[2] <= CTC_MAYBE]
+        ok = [r + ([m.num_check(em, nm, r[0], r[1]) for nm in r[4]] if em is not None else [],) for r in ok]
+        good = [r for r in ok if all(x[0] <= NUM_MARGIN for x in r[5])]
+        if r_has_num(ok) and good:                         # 숫자를 맞게 읽은 테이크가 있으면 그중에서 고름
+            pick_from = good
+        else:
+            pick_from = ok
         if not ok:
             out.append(None)
             alts.append([])
             continue
-        best = min(r[2] for r in ok)
-        pick = max((r for r in ok if r[2] <= best + LATE_MARGIN), key=lambda r: r[0])
+        best = min(r[2] for r in pick_from)
+        pick = max((r for r in pick_from if r[2] <= best + LATE_MARGIN), key=lambda r: r[0])
         out.append(pick)
         alts.append(sorted(ok, key=lambda r: r[0]))
         lo = pick[1] - 0.1
@@ -878,7 +1125,7 @@ def render_dub(proj, cut=None, only=None):
     """편집 정보 → (편집본, 문장별 [편집본 시작초, 원본 구간들, 앞 쉼초] 또는 None)
     only: 이 문장 번호들(0부터)만 이어 붙임(미리 듣기)"""
     if cut is None:
-        cut = Cutter(project_audio(proj))
+        cut = project_cutter(proj)
     units = [tuple(u) for u in proj["units"]]
     sents = proj["sentences"]
     iv = proj.get("kind") == "interview"     # 인터뷰: 조각은 찾은 구간 그대로, 이음매 쉼은 짧게(원래 쉼 0.08~0.35초)
@@ -985,7 +1232,7 @@ def render_dub(proj, cut=None, only=None):
     if pieces and prev_b is not None and only is None and want > 0:
         L = max(0.05, want - POST_PAD)
         f0, f1 = int(prev_b * 100), int((prev_b + L) * 100)
-        quiet = f1 <= len(cut.db) and all(cut.db[f] < cut.thr for f in range(f0, f1))
+        quiet = f1 <= (cut.nb if f0 < cut.nb else len(cut.db)) and all(cut.db[f] < cut.thr for f in range(f0, f1))
         tail = cut._piece(prev_b, prev_b + L) if quiet else cut.gap(L)
         nf = min(len(tail), int(0.3 * SR))
         if nf:
@@ -1017,12 +1264,13 @@ def load_project(path):
 def dub_by_script(reporter, dub_path, words, log=print):
     """원고 중심 더빙 편집. 반환: (원본, 편집본, 리포트 줄, 확인 필요 수, 문장 안 자른 곳 수, 편집 정보)"""
     m = get_w2v(log)
-    R = m.rel_table(w2v_emissions(dub_path, log))
+    em = w2v_emissions(dub_path, log)
+    R = m.rel_table(em)
     audio = load_audio(dub_path)
     cut = Cutter(audio)
     units = cut.units()
     log("  원고와 소리를 직접 맞추는 중...")
-    picks, alts = pick_readings(m, R, units, [it["text"] for it in reporter], len(audio) / SR, log)
+    picks, alts = pick_readings(m, R, units, [it["text"] for it in reporter], len(audio) / SR, log, em=em)
 
     def said(a, b):
         return "".join(w["w"] for w in words if w["e"] > a and w["s"] < b).strip()
@@ -1030,7 +1278,10 @@ def dub_by_script(reporter, dub_path, words, log=print):
     sents = []
     for it, p, al in zip(reporter, picks, alts):
         takes = [{"s": r[0], "e": r[1], "loss": r[2], "drops": list(r[3]),
-                  "drop_text": {str(u): said(*units[u]) for u in r[3]}} for r in al]
+                  "drop_text": {str(u): said(*units[u]) for u in r[3]},
+                  "nums": [{"expr": nm[0], "read": nm[1], "margin": ck[0],
+                            "heard": ck[1] if ck[0] > NUM_MARGIN else None}
+                           for nm, ck in zip(r[4], r[5])]} for r in al]
         sents.append({"text": it["text"], "takes": takes,
                       "take": al.index(p) if p else None, "auto_take": al.index(p) if p else None,
                       "ds": 0.0, "de": 0.0, "keep": [], "gap": None, "xcuts": []})
@@ -1054,6 +1305,15 @@ def dub_by_script(reporter, dub_path, words, log=print):
         lines.append(f"{k:2d}. [{flag}] {how}  원본 {fmt_t(b[0][0])}~{fmt_t(b[-1][1])}"
                      f"  → 편집본 {fmt_t(inf['pos'])}  원고 대조 {'좋음' if loss <= 3 else '보통' if loss <= CTC_OK else '낮음'}")
         lines.append(f"    원고: {st['text']}")
+        for nm in tk.get("nums", []):                     # 숫자는 틀리면 안 되므로 늘 들어볼 곳에 올림
+            bad = bool(nm.get("heard"))
+            warn += bad
+            if bad:
+                lines.append(f"    숫자: [확인 필요] 원고는 {nm['expr']}, 녹음에서는 {nm['heard']}로 들림")
+                pts.append((inf["pos"], f"{k}번 문장 · 숫자 확인: 원고는 {nm['expr']}, 녹음에서는 {nm['heard']}", True))
+            else:
+                lines.append(f"    숫자: {nm['expr']} → '{nm['read']}'")
+                pts.append((inf["pos"], f"{k}번 문장 · 숫자 {nm['expr']} → '{nm['read']}'", False))
         if flag != "OK":
             lines.append(f"    인식: {said(tk['s'], tk['e'])}")
             pts.append((inf["pos"], f"{k}번 문장 · 원고와 덜 맞음", True))
@@ -1086,8 +1346,9 @@ def _edit_dub(reporter, dub_path, out_dir, stem, log, step):
 
 
 def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise="끄기", iv_clarity="끄기",
-                progress=None, points=None):
+                progress=None, points=None, out_dir=None):
     """dub_path·interview_paths 중 하나만 있어도 됨 (더빙만 / 인터뷰만 편집)
+    out_dir: 결과를 둘 폴더. 없으면 녹음 옆 (새 화면은 작업 폴더에 두고, 저장을 눌러야 녹음 옆에 씀)
     progress(단계, 설명): 0 원고 · 1 더빙 · 2 인터뷰 · 3 저장
     points: 리스트를 주면 들어볼 곳을 채움 {"proj": 편집정보 경로 또는 None, "t": 편집본 초, "text", "warn"}"""
     step = progress or (lambda i, t: None)
@@ -1111,7 +1372,8 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
     if not w2v_available():
         raise RuntimeError(f"한국어 음성인식 모델이 없어요: {W2V_DIR}")
     base = dub_path or interview_paths[0]              # 결과는 이 파일 옆에 저장
-    out_dir = os.path.dirname(base)
+    out_dir = out_dir or os.path.dirname(base)
+    os.makedirs(out_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(base))[0]
     rep = [f"리포트 자동 편집 결과",
            f"더빙 원본: {os.path.basename(dub_path)}" if dub_path else "더빙: 넣지 않음 (인터뷰만 편집)", ""]
@@ -1142,11 +1404,13 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
             rep.append(f"  소리 다듬기: 잡음 제거 {iv_denoise} · 목소리 또렷하게 {iv_clarity}")
         n_out, proc = 0, {}
         for qn, q in enumerate(quotes, 1):
-            best = None
+            best, qtext, qnums = None, q["text"], []
+            qv = number_variants(q["text"])[:IV_NUM_VARIANTS]
             for p, w, R in iv:
-                res = m.splice(R, q["text"])
-                if res and (best is None or res[1] < best[1][1]):
-                    best = (p, res, w)
+                for vt, vinfo in qv:
+                    res = m.splice(R, vt)
+                    if res and (best is None or res[1] < best[1][1]):
+                        best, qtext, qnums = (p, res, w), vt, vinfo
             if (best is None or best[1][1] > IV_MAYBE
                     or len(best[1][2]) / len(best[1][0]) < IV_MIN_PIECE):
                 rep.append(f"{qn}. [건너뜀] {q['speaker']}: 넣은 녹취 파일에 없는 말 → 싱크 인터뷰로 보고 파일 안 만듦")
@@ -1164,7 +1428,7 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
             icut = proc[p]
             _, bounds, gaps = icut.splice_clip(pcs)
             # 파형 화면에서 고칠 수 있게 조각마다 편집 정보로 (더빙의 문장 자리에 조각)
-            wl = [(x, len(norm(x))) for x in q["text"].split()]
+            wl = [(x, len(norm(x))) for x in qtext.split()]
 
             def piece_text(ca, cb):
                 out, pos = [], 0
@@ -1177,6 +1441,7 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
                       "take": 0, "auto_take": 0, "ds": 0.0, "de": 0.0, "keep": [], "gap": None, "xcuts": []}
                      for a, b, ca, cb in bounds]
             iproj = {"version": 1, "kind": "interview", "dub": p, "speaker": q["speaker"], "quote": q["text"],
+                     "nums": [{"expr": ex, "read": rd} for ex, rd, *_ in qnums],
                      "denoise": iv_denoise, "clarity": iv_clarity, "units": [], "sentences": sents}
             seg, iinfo = render_dub(iproj, icut)
             name = re.sub(r'[\\/:*?"<>|]', "", q["speaker"]) or "인터뷰"
@@ -1194,6 +1459,9 @@ def edit_report(script_text, dub_path, interview_paths=(), log=print, iv_denoise
             if loss > IV_OK:
                 points.append({"proj": project_path(o), "t": 0.0, "text": f"인터뷰 {q['speaker']}".strip() + " · 원고와 덜 맞음",
                                "warn": True})
+            for ex, rd, *_ in qnums:
+                points.append({"proj": project_path(o), "t": 0.0,
+                               "text": f"인터뷰 {q['speaker']}".strip() + f" · 숫자 {ex} → '{rd}'", "warn": False})
             n_out += 1
             flag = "OK" if loss <= IV_OK else "확인 필요"
             warn += flag != "OK"
